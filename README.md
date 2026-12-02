@@ -147,7 +147,8 @@ OUT/
   global_conditions/label_tok*.npy    #   and its token sequence
   global_conditions/text_emb.npy      #   the same for each text
   global_conditions/text_tok*.npy
-  dataset_meta.json                   # chunk + acoustic params (re-run safety)
+  dataset_meta.json                   # chunk + acoustic params (re-run safety),
+                                      #   and 'conditions': those in every chunk
   splits.json                         # source -> train/val/test, plus the
                                       #   per-split counts in BOTH units (see §2)
   source_manifest.json                # what each source was (size/mtime) and which
@@ -181,7 +182,8 @@ python_gpu_lock -n 2 -- python preprocess_stream.py <SRC> <OUT> --device cuda \
   them (file i to GPU i mod N), and each file is done entirely by one GPU.
 - **Once, by the first process:** `splits.json` and `dataset_meta.json` before
   the others start; after all of them have finished, `source_manifest.json`, the
-  per-class image bank, the text table, the chunk counts.
+  per-class image bank, the text table, the chunk counts, the `conditions` in
+  `dataset_meta.json`.
 - **Same dataset as on one GPU:** same files, same split, meta, manifest and
   wavs. The values move as when `--batch_size` changes, because a chunk shares
   its GPU batch with other chunks: on the 15 Oct test (56 chunks) 10 latents

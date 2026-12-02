@@ -1719,6 +1719,41 @@ def check_or_write_meta(out_root: Path, meta: dict):
         _atomic_write_json(p, meta)
 
 
+def record_conditions(out_root: Path) -> Tuple[list, dict, int]:
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+
+    def names_in(path):
+        try:
+            with np.load(str(path)) as data:
+                return data.files
+        except Exception:
+            return []
+
+    latent_root = out_root / "latents"
+    latents = list(latent_root.rglob("*.npy"))
+    npzs = [out_root / "conditions" / p.relative_to(latent_root).with_suffix(".npz")
+            for p in latents]
+    present = Counter()
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        for i in range(0, len(npzs), 4096):
+            for names in ex.map(names_in, npzs[i:i + 4096]):
+                present.update(names)
+    banks = out_root / "global_conditions" / "image"
+    n_image = sum(n for c, n in Counter(p.parent.name for p in latents).items()
+                  if (banks / f"{sanitize_class_name(c)}.json").exists())
+    if n_image:
+        present["image"] = n_image
+    in_every_chunk = sorted(n for n, c in present.items() if c == len(latents))
+    p = out_root / "dataset_meta.json"
+    meta = json.loads(p.read_text())
+    if meta.get("conditions") != in_every_chunk:
+        meta["conditions"] = in_every_chunk
+        _atomic_write_json(p, meta)
+    partial = {n: c for n, c in sorted(present.items()) if c < len(latents)}
+    return in_every_chunk, partial, len(latents)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Streaming preprocessing (chunk -> codec encode -> latents), "
@@ -2439,6 +2474,7 @@ def main():
     if write_text:
         write_text_table(out_root, args.source_dir, metadata, args.class_name,
                          registry.global_extractors["text"], force=args.force)
+    in_every_chunk, partial, n_chunks = record_conditions(out_root)
 
     print("\nDONE")
     print(f"  latents encoded this run: {n_lat}")
@@ -2448,6 +2484,10 @@ def main():
     print("  CPU conditions / wav were written in-stream by the workers "
           "(counts not aggregated across processes).")
     print_chunk_counts(out_root, split_groups)
+    print(f"  conditions in every chunk: {in_every_chunk or 'none'}")
+    print(f"  recorded as 'conditions' in {out_root / 'dataset_meta.json'}")
+    for name, n in partial.items():
+        print(f"  WARNING: '{name}' only in {n}/{n_chunks} chunk(s)")
     print(f"  output: {out_root}")
 
 

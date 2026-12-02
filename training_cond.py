@@ -197,7 +197,9 @@ def _load_dataset_meta(latent_root):
     p = Path(latent_root).parent / "dataset_meta.json"
     if p.exists():
         try:
-            return json.loads(p.read_text())
+            meta = json.loads(p.read_text())
+            meta.pop("conditions", None)
+            return meta
         except Exception:
             return None
     return None
