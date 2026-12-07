@@ -46,12 +46,13 @@ def euler_grid(steps, schedule="uniform", t_start=1.0):
     if schedule not in T_SCHEDULES:
         raise ValueError(f"t_schedule {schedule!r}: expected one of "
                          f"{list(T_SCHEDULES)}")
-    g = [t_start * (1.0 - i / n) for i in range(n + 1)]
+    g = [1.0 - i / n for i in range(n + 1)]
     if schedule == "logsnr_uniform":
         g = ([g[0]]
              + [1.0 / (1.0 + math.exp(LOGSNR_END - t * (LOGSNR_END - LOGSNR_START)))
                 for t in g[1:-1]]
              + [0.0])
+    g = [t_start * t for t in g]
     return [(g[i], g[i + 1] - g[i]) for i in range(n)]
 
 
