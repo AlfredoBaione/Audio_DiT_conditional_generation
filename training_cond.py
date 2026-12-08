@@ -4339,6 +4339,9 @@ if __name__ == "__main__":
     if DIST.enabled:
         from torch.nn.parallel import DistributedDataParallel as DDP
         _on_gpu = (device == "cuda")
+        for _p in model.parameters():
+            if _p.requires_grad:
+                _p.grad = torch.zeros_like(_p)
         train_model = DDP(
             model,
             device_ids=[DIST.local_rank] if _on_gpu else None,
