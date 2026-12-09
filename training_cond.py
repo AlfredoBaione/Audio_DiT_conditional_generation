@@ -3435,6 +3435,8 @@ def build_ckpt_data(model, ema, optimizer, scheduler, scaler, step,
         "memory_tokens":        int(cfg.model.get("memory_tokens", 0)),
         "t_features":           str(cfg.model.get("t_features", "high_freq")),
         "adaln":                str(cfg.model.get("adaln", "shared")),
+        "gated_attention":      bool(cfg.model.gated_attention),
+        "cross_adaln":          bool(cfg.model.cross_adaln),
         "inpainting":           bool(cfg.training.get("inpainting", False)),
         "normalize_latents":    bool(cfg.data.normalize_latents),
         "codec":                lc.active().name,
@@ -4162,6 +4164,10 @@ if __name__ == "__main__":
     MEMORY_TOKENS = int(cfg.model.get("memory_tokens", 0))
     T_FEATURES = str(cfg.model.get("t_features", "high_freq"))
     ADALN = str(cfg.model.get("adaln", "shared"))
+    GATED_ATTENTION = bool(cfg.model.gated_attention)
+    CROSS_ADALN = bool(cfg.model.cross_adaln)
+    INIT = str(cfg.model.init)
+    GRAD_CHECKPOINTING = bool(cfg.training.grad_checkpointing)
     INPAINTING = bool(cfg.training.get("inpainting", False))
     print(f"[MODEL] Building ConditionedAudioDiT-{cfg.model.kind} "
           f"| frame={list(FRAME_COND_DIMS)} | global={list(GLOBAL_CONFIGS)} "
@@ -4170,6 +4176,8 @@ if __name__ == "__main__":
           f"| attention={ATTENTION} | qk_norm={QK_NORM} "
           f"| memory_tokens={MEMORY_TOKENS} "
           f"| t_features={T_FEATURES} | adaln={ADALN} "
+          f"| gated_attention={GATED_ATTENTION} | cross_adaln={CROSS_ADALN} "
+          f"| init={INIT} | grad_checkpointing={GRAD_CHECKPOINTING} "
           f"| inpainting={INPAINTING}")
     model = ConditionedAudioDiT(
         kind=cfg.model.kind,
@@ -4185,6 +4193,10 @@ if __name__ == "__main__":
         memory_tokens=MEMORY_TOKENS,
         t_features=T_FEATURES,
         adaln=ADALN,
+        gated_attention=GATED_ATTENTION,
+        cross_adaln=CROSS_ADALN,
+        init=INIT,
+        grad_checkpointing=GRAD_CHECKPOINTING,
         inpainting=INPAINTING,
         token_dim=lc.active().latent_dim,
     ).to(device)

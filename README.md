@@ -793,14 +793,32 @@ guidance recovers a control signal that is not in the `.npz` to begin with.
   a 1×1 convolution starting at zero; no norm and no modulation here. With `per_block`:
   LayerNorm without gain (ε = 1e-6), scale and shift from a `SiLU-Linear` on `c`, then
   a `Linear` with bias; no convolution.
-- **Initialisation.** PyTorch's default everywhere, except zeros on the last layer of
+- **Initialisation** — `model.init`. `pytorch` (default): PyTorch's default everywhere, except zeros on the last layer of
   every context and re-injection branch and on the input convolution. With `shared`,
   also zeros on the last layer of attention, cross-attention and feed-forward and on
   the output convolution: every block starts as the identity and the output of the
   model does not start at zero. With `per_block`, zeros on the last layer of every
   `SiLU-Linear` of the modulation, on the last layer of the cross-attention and on the
   final `Linear`: every block starts as the identity and the output of the model
-  starts at zero.
+  starts at zero. `depth_scaled` (as in MusicBox): first every `Linear` is drawn from a
+  normal truncated at ±3 std, std = 1/√fan_in, biases at zero, and the last `Linear` of
+  every residual branch (attention, cross-attention, feed-forward) is multiplied by
+  1/√(number of residual branches of the model); then the zeros above.
+- **Gated attention** — `model.gated_attention` (`false` = off, the default). The output of
+  every attention (self and cross, after the heads are concatenated, before its last
+  `Linear`) is multiplied by `sigmoid(Linear(x))`, element by element, with `x` the input
+  of that attention (Qiu et al., Gated Attention for LLMs; as in MusicBox). The gate
+  `Linear` has no bias and starts at zero, so the gate starts at 0.5 everywhere. Adds
+  `hidden²` parameters per attention.
+- **Cross-attention modulation** — `model.cross_adaln` (`false` = off, the default; only
+  with the text in cross-attention). The cross-attention branch gets its own scale,
+  shift and gate from `c`, like the other two branches: 9 vectors instead of 6
+  (as in MusicBox). With `per_block` its last `Linear` is not set to zero, because its
+  gate already starts at zero.
+- **Gradient checkpointing** — `training.grad_checkpointing` (`false` = off, the
+  default). During training the blocks do not keep their activations: they are
+  computed again in the backward pass. Less memory per sample, one more forward of the
+  blocks per step, same numbers.
 
 ### Self-attention — `model.attention`
 

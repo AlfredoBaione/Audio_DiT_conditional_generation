@@ -6,6 +6,7 @@ from typing import Dict, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from conditions import FrameConditionEncoder, GlobalConditionEncoder
 
@@ -14,6 +15,7 @@ from conditions import FrameConditionEncoder, GlobalConditionEncoder
 ATTENTION_KINDS = ("standard", "differential")
 TEXT_CONDITIONING_KINDS = ("ada", "cross_att", "all")
 ADALN_KINDS = ("shared", "per_block")
+INIT_KINDS = ("pytorch", "depth_scaled")
 T_FEATURE_CYCLES = {
     "high_freq": (0.5, 10000.0),
     "low_freq": (1e-4 / (2 * math.pi), 1.0 / (2 * math.pi)),
@@ -79,7 +81,7 @@ class TimestepEmbedder(nn.Module):
 
 class SelfAttention(nn.Module):
     def __init__(self, hidden_size: int, n_heads: int, differential: bool = False,
-                 theta: float = 10000.0, qk_norm: bool = False):
+                 theta: float = 10000.0, qk_norm: bool = False, gated: bool = False):
         super().__init__()
         assert hidden_size % n_heads == 0
         self.n_heads  = n_heads
@@ -88,6 +90,7 @@ class SelfAttention(nn.Module):
 
         self.qkv  = nn.Linear(hidden_size, self.n_proj * hidden_size, bias=False)
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.gate = nn.Linear(hidden_size, hidden_size, bias=False) if gated else None
         self.q_norm, self.k_norm = make_qk_norms(self.head_dim, qk_norm)
 
         inv_freq = rope_inv_freq(rope_dim(self.head_dim), theta=theta)
@@ -113,7 +116,10 @@ class SelfAttention(nn.Module):
         out = self._attend(parts[0], parts[1], v, cos, sin)
         if self.n_proj == 5:
             out = out - self._attend(parts[3], parts[4], v, cos, sin)
-        return self.proj(out.transpose(1, 2).reshape(B, S, -1))
+        out = out.transpose(1, 2).reshape(B, S, -1)
+        if self.gate is not None:
+            out = out * torch.sigmoid(self.gate(x))
+        return self.proj(out)
 
 
 class FFN(nn.Module):
@@ -133,7 +139,7 @@ class FFN(nn.Module):
 
 class CrossAttention(nn.Module):
     def __init__(self, hidden_size: int, n_heads: int, differential: bool = False,
-                 qk_norm: bool = False):
+                 qk_norm: bool = False, gated: bool = False):
         super().__init__()
         assert hidden_size % n_heads == 0
         self.n_heads = n_heads
@@ -142,6 +148,7 @@ class CrossAttention(nn.Module):
         self.q = nn.Linear(hidden_size, (2 if differential else 1) * hidden_size, bias=False)
         self.kv = nn.Linear(hidden_size, (3 if differential else 2) * hidden_size, bias=False)
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.gate = nn.Linear(hidden_size, hidden_size, bias=False) if gated else None
         self.q_norm, self.k_norm = make_qk_norms(self.head_dim, qk_norm)
 
     def _split(self, p: torch.Tensor, n: int):
@@ -162,7 +169,10 @@ class CrossAttention(nn.Module):
             q, = self._split(self.q(x), 1)
             k, v = self._split(self.kv(ctx), 2)
             out = self._attend(q, k, v)
-        return self.proj(out.transpose(1, 2).reshape(B, T, C))
+        out = out.transpose(1, 2).reshape(B, T, C)
+        if self.gate is not None:
+            out = out * torch.sigmoid(self.gate(x))
+        return self.proj(out)
 
 
 class FinalLayer(nn.Module):
@@ -181,27 +191,29 @@ class DiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads,
                  mlp_ratio=4.0, drop=0.0, cross_attention=False,
                  attention="standard", qk_norm=False,
-                 inpaint_ctx_dim=0, adaln="shared"):
+                 inpaint_ctx_dim=0, adaln="shared",
+                 gated_attention=False, cross_adaln=False):
         super().__init__()
+        self.n_mod = 9 if cross_adaln else 6
         self.norm1 = nn.RMSNorm(hidden_size, eps=1e-5)
         self.attn  = SelfAttention(hidden_size, num_heads,
                                    differential=attention == "differential",
-                                   qk_norm=qk_norm)
+                                   qk_norm=qk_norm, gated=gated_attention)
         self.norm2 = nn.RMSNorm(hidden_size, eps=1e-5)
         self.mlp   = FFN(hidden_size, mlp_ratio=mlp_ratio, dropout=drop)
         self.adaLN = None
         self.adaLN_bias = None
         if adaln == "per_block":
-            self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, 6 * hidden_size))
+            self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, self.n_mod * hidden_size))
         else:
-            self.adaLN_bias = nn.Parameter(torch.randn(6 * hidden_size) / hidden_size ** 0.5)
+            self.adaLN_bias = nn.Parameter(torch.randn(self.n_mod * hidden_size) / hidden_size ** 0.5)
         self.norm_cross = None
         self.cross_attn = None
         if cross_attention:
             self.norm_cross = nn.RMSNorm(hidden_size, eps=1e-5)
             self.cross_attn = CrossAttention(hidden_size, num_heads,
                                              differential=attention == "differential",
-                                             qk_norm=qk_norm)
+                                             qk_norm=qk_norm, gated=gated_attention)
         self.inpaint_embed = None
         if int(inpaint_ctx_dim or 0) > 0:
             self.inpaint_embed = nn.Sequential(
@@ -212,14 +224,20 @@ class DiTBlock(nn.Module):
 
     def forward(self, x, mod, ctx=None, inpaint=None):
         if self.adaLN is None:
-            scale_a, shift_a, gate_a, scale_f, shift_f, gate_f = (
-                self.adaLN_bias + mod).unsqueeze(1).chunk(6, dim=-1)
+            scale_a, shift_a, gate_a, scale_f, shift_f, gate_f, *mod_c = (
+                self.adaLN_bias + mod).unsqueeze(1).chunk(self.n_mod, dim=-1)
             gate_a, gate_f = torch.sigmoid(1 - gate_a), torch.sigmoid(1 - gate_f)
         else:
-            scale_a, shift_a, gate_a, scale_f, shift_f, gate_f = (
-                self.adaLN(mod)).unsqueeze(1).chunk(6, dim=-1)
+            scale_a, shift_a, gate_a, scale_f, shift_f, gate_f, *mod_c = (
+                self.adaLN(mod)).unsqueeze(1).chunk(self.n_mod, dim=-1)
         x = x + gate_a * self.attn(fp32_norm(self.norm1, x) * (1 + scale_a) + shift_a)
-        if self.cross_attn is not None:
+        if mod_c:
+            scale_c, shift_c, gate_c = mod_c
+            if self.adaLN is None:
+                gate_c = torch.sigmoid(1 - gate_c)
+            x = x + gate_c * self.cross_attn(
+                fp32_norm(self.norm_cross, x) * (1 + scale_c) + shift_c, ctx)
+        elif self.cross_attn is not None:
             x = x + self.cross_attn(fp32_norm(self.norm_cross, x), ctx)
         if self.inpaint_embed is not None:
             x = x + left_pad(self.inpaint_embed(inpaint), x.shape[1])
@@ -254,6 +272,10 @@ class ConditionedAudioDiT(nn.Module):
         memory_tokens:        int  = 0,
         t_features:           str  = "high_freq",
         adaln:                str  = "shared",
+        gated_attention:      bool = False,
+        cross_adaln:          bool = False,
+        init:                 str  = "pytorch",
+        grad_checkpointing:   bool = False,
     ):
         super().__init__()
         cfg = self.CONFIGS[kind]
@@ -270,6 +292,8 @@ class ConditionedAudioDiT(nn.Module):
                 f"t_features must be one of {tuple(T_FEATURE_CYCLES)}, got {t_features!r}")
         if adaln not in ADALN_KINDS:
             raise ValueError(f"adaln must be one of {ADALN_KINDS}, got {adaln!r}")
+        if init not in INIT_KINDS:
+            raise ValueError(f"init must be one of {INIT_KINDS}, got {init!r}")
         self.attention   = attention
         self.qk_norm     = bool(qk_norm)
         self.inpainting  = bool(inpainting)
@@ -287,6 +311,14 @@ class ConditionedAudioDiT(nn.Module):
                                     if k != "text" or text_conditioning != "cross_att"}
         self.has_frame  = len(self.frame_cond_dims)     > 0
         self.has_global = len(self.global_cond_configs) > 0
+        if cross_adaln and not self.text_in_cross:
+            raise ValueError("cross_adaln modulates the cross-attention: it needs the text in "
+                             "cross-attention (text_conditioning cross_att or all)")
+        self.gated_attention = bool(gated_attention)
+        self.cross_adaln = bool(cross_adaln)
+        self.init = init
+        self.grad_checkpointing = bool(grad_checkpointing)
+        n_mod = 9 if self.cross_adaln else 6
 
         if self.has_frame:
             missing = set(self.frame_cond_dims) - set(self.frame_cond_out_dims)
@@ -316,7 +348,7 @@ class ConditionedAudioDiT(nn.Module):
             self.adaLN = nn.Sequential(
                 nn.Linear(hidden_size, hidden_size),
                 nn.SiLU(),
-                nn.Linear(hidden_size, 6 * hidden_size),
+                nn.Linear(hidden_size, n_mod * hidden_size),
             )
 
         if self.has_global:
@@ -342,7 +374,8 @@ class ConditionedAudioDiT(nn.Module):
                      cross_attention=self.text_in_cross,
                      attention=attention, qk_norm=self.qk_norm,
                      inpaint_ctx_dim=self.inpaint_ctx_dim,
-                     adaln=adaln)
+                     adaln=adaln, gated_attention=self.gated_attention,
+                     cross_adaln=self.cross_adaln)
             for i in range(n_layers)
         ])
 
@@ -442,6 +475,19 @@ class ConditionedAudioDiT(nn.Module):
                  "one Linear-SiLU-Linear on c + a bias per block, gate sigmoid(1 - g); "
                  "no modulation at the output"))
 
+        print(f"  Gated attention: sigmoid(Linear(x)) on the output of every attention, "
+              f"before its last Linear | +{n_layers * (2 if self.text_in_cross else 1) * hidden_size ** 2 / 1e6:.2f}M params"
+              if self.gated_attention else "  Gated attention: OFF")
+        if self.text_in_cross:
+            print("  Cross-attention modulation: scale, shift and gate from c, as the other branches"
+                  if self.cross_adaln else "  Cross-attention modulation: OFF")
+        print(f"  Initialisation: {init}"
+              + (" | truncated normal, std 1/sqrt(fan_in), biases at zero; last Linear of every "
+                 f"residual branch x 1/sqrt({sum(3 if b.cross_attn is not None else 2 for b in self.blocks)})"
+                 if init == "depth_scaled" else ""))
+        if self.grad_checkpointing:
+            print("  Gradient checkpointing: ON (blocks recomputed in the backward pass)")
+
         if self.qk_norm:
             n_att = n_layers * (2 if self.text_in_cross else 1)
             print(f"  QK-norm: per-head RMSNorm on q and k before RoPE "
@@ -461,6 +507,21 @@ class ConditionedAudioDiT(nn.Module):
             print("  Inpainting context: OFF")
 
     def initialize_weights(self):
+        if self.init == "depth_scaled":
+            for m in self.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.trunc_normal_(m.weight, std=m.in_features ** -0.5,
+                                          a=-3 * m.in_features ** -0.5, b=3 * m.in_features ** -0.5)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+            n_branches = sum(3 if b.cross_attn is not None else 2 for b in self.blocks)
+            for block in self.blocks:
+                outs = [block.attn.proj, block.mlp.out]
+                if block.cross_attn is not None:
+                    outs.append(block.cross_attn.proj)
+                for lin in outs:
+                    lin.weight.data.mul_(n_branches ** -0.5)
+
         for block in self.blocks:
             if block.adaLN is None:
                 nn.init.zeros_(block.attn.proj.weight)
@@ -488,7 +549,10 @@ class ConditionedAudioDiT(nn.Module):
                 nn.init.constant_(gate[-1].bias, 1.0)
 
         for block in self.blocks:
-            if block.cross_attn is not None:
+            for att in (block.attn, block.cross_attn):
+                if att is not None and att.gate is not None:
+                    nn.init.zeros_(att.gate.weight)
+            if block.cross_attn is not None and not (block.n_mod == 9 and block.adaLN is not None):
                 nn.init.zeros_(block.cross_attn.proj.weight)
             if block.inpaint_embed is not None:
                 nn.init.constant_(block.inpaint_embed[-1].weight, 0)
@@ -606,7 +670,10 @@ class ConditionedAudioDiT(nn.Module):
                 gate = torch.repeat_interleave(
                     gate, self.frame_slot_repeats, dim=-1).unsqueeze(1)
                 x = x + left_pad(reinject[str(i)](frame_proj * gate), x.shape[1])
-            x = block(x, mod, ctx, inpaint)
+            if self.grad_checkpointing and self.training:
+                x = checkpoint(block, x, mod, ctx, inpaint, use_reentrant=False)
+            else:
+                x = block(x, mod, ctx, inpaint)
 
         x = x[:, self.n_memory:]
         if self.final_layer is not None:

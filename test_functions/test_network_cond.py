@@ -611,6 +611,141 @@ def test_text_conditioning_modes():
         pass
 
 
+
+def _text_kw(**extra):
+    return dict(token_dim=TOKEN_DIM, kind='S', frame_cond_dims={}, frame_cond_out_dims={},
+                global_cond_configs={"text": {"dim": 512}}, text_conditioning="cross_att",
+                text_ctx_dim=768, **extra)
+
+
+def _text_inputs(L=5):
+    x, t = _inputs()
+    return x, t, torch.randn(B, L, 768), torch.ones(B, L, dtype=torch.bool)
+
+
+def test_gated_attention():
+    torch.manual_seed(0)
+    off = ConditionedAudioDiT(**_text_kw(adaln="per_block"))
+    torch.manual_seed(0)
+    on = ConditionedAudioDiT(**_text_kw(adaln="per_block", gated_attention=True))
+    extra = sorted(set(on.state_dict()) - set(off.state_dict()))
+    assert len(extra) == 2 * len(on.blocks) and all(k.endswith(".gate.weight") for k in extra)
+    for blk in on.blocks:
+        for att in (blk.attn, blk.cross_attn):
+            assert att.gate.bias is None and not att.gate.weight.any()
+    with torch.no_grad():
+        for att_on, att_off in ((on.blocks[0].attn, off.blocks[0].attn),
+                                (on.blocks[0].cross_attn, off.blocks[0].cross_attn)):
+            att_on.load_state_dict({k: v for k, v in att_off.state_dict().items()}, strict=False)
+            nn.init.normal_(att_on.proj.weight, std=0.02)
+            att_off.proj.weight.copy_(att_on.proj.weight)
+        xa, ctx = torch.randn(B, N, 512), torch.randn(B, 5, 512)
+        sa_on, sa_off = on.blocks[0].attn, off.blocks[0].attn
+        assert torch.allclose(sa_on(xa), 0.5 * sa_off(xa), atol=1e-6)
+        ca_on, ca_off = on.blocks[0].cross_attn, off.blocks[0].cross_attn
+        assert torch.allclose(ca_on(xa, ctx), 0.5 * ca_off(xa, ctx), atol=1e-6)
+        nn.init.normal_(sa_on.gate.weight, std=0.02)
+        g = torch.sigmoid(sa_on.gate(xa))
+        h = sa_on.qkv(xa).reshape(B, N, 3, 8, 64).permute(2, 0, 3, 1, 4).unbind(0)
+        cos, sin = sa_on._cos_sin(N, xa.device, xa.dtype)
+        o = sa_on._attend(h[0], h[1], h[2], cos, sin).transpose(1, 2).reshape(B, N, 512)
+        assert torch.allclose(sa_on(xa), sa_on.proj(o * g), atol=1e-6)
+    d = ConditionedAudioDiT(**_text_kw(attention="differential", gated_attention=True))
+    x, t, tok, mask = _text_inputs()
+    _wake_up(d)
+    out = d(x, t, text_context=tok, text_context_mask=mask)
+    out.square().mean().backward()
+    assert d.blocks[0].attn.gate.weight.grad.abs().sum() > 0
+    assert d.blocks[0].cross_attn.gate.weight.grad.abs().sum() > 0
+
+
+def test_cross_adaln():
+    for adaln in ("shared", "per_block"):
+        torch.manual_seed(0)
+        m = ConditionedAudioDiT(**_text_kw(adaln=adaln, cross_adaln=True))
+        hid = 512
+        blk = m.blocks[0]
+        assert blk.n_mod == 9
+        if adaln == "shared":
+            assert m.adaLN[-1].out_features == 9 * hid and blk.adaLN_bias.shape == (9 * hid,)
+            assert not blk.cross_attn.proj.weight.any()
+        else:
+            assert blk.adaLN[-1].out_features == 9 * hid and not blk.adaLN[-1].weight.any()
+            assert blk.cross_attn.proj.weight.any()
+        x, t, tok, mask = _text_inputs()
+        h = torch.randn(B, N, hid)
+        mod = torch.randn(B, hid if adaln == "per_block" else 9 * hid)
+        ctx = torch.randn(B, 5, hid)
+        with torch.no_grad():
+            if adaln == "per_block":
+                nn.init.normal_(blk.adaLN[-1].weight, std=0.02)
+                mods = blk.adaLN(mod)
+            else:
+                nn.init.normal_(blk.cross_attn.proj.weight, std=0.02)
+                mods = blk.adaLN_bias + mod
+            s = mods.unsqueeze(1).chunk(9, dim=-1)
+            ga, gf, gc = s[2], s[5], s[8]
+            if adaln == "shared":
+                ga, gf, gc = (torch.sigmoid(1 - g) for g in (ga, gf, gc))
+            r = h + ga * blk.attn(blk.norm1(h) * (1 + s[0]) + s[1])
+            r = r + gc * blk.cross_attn(blk.norm_cross(r) * (1 + s[6]) + s[7], ctx)
+            r = r + gf * blk.mlp(blk.norm2(r) * (1 + s[3]) + s[4])
+            assert torch.allclose(blk(h, mod, ctx), r, atol=1e-5)
+        m2 = ConditionedAudioDiT(**_text_kw(adaln=adaln, cross_adaln=True))
+        opt = torch.optim.SGD(m2.parameters(), lr=1e-2)
+        for _ in range(3):
+            opt.zero_grad()
+            (m2(x, t, text_context=tok, text_context_mask=mask) - 1).square().mean().backward()
+            opt.step()
+        assert m2.blocks[0].cross_attn.proj.weight.grad.abs().sum() > 0
+    try:
+        ConditionedAudioDiT(token_dim=TOKEN_DIM, kind='S', frame_cond_dims={},
+                            frame_cond_out_dims={}, global_cond_configs={"text": {"dim": 512}},
+                            cross_adaln=True)
+        raise AssertionError("cross_adaln without cross-attention should have raised")
+    except ValueError:
+        pass
+
+
+def test_depth_scaled_init():
+    torch.manual_seed(0)
+    m = ConditionedAudioDiT(**_text_kw(adaln="per_block", init="depth_scaled"))
+    hid, n_br = 512, 3 * len(m.blocks)
+    blk = m.blocks[0]
+    w = blk.attn.qkv.weight
+    assert abs(w.std().item() - hid ** -0.5 * 0.9866) < 2e-3 and w.abs().max() <= 3 * hid ** -0.5
+    for lin, fan_in in ((blk.attn.proj, hid), (blk.mlp.out, 4 * hid)):
+        exp = fan_in ** -0.5 * n_br ** -0.5 * 0.9866
+        assert abs(lin.weight.std().item() / exp - 1) < 0.02, (lin, lin.weight.std().item(), exp)
+    assert not blk.cross_attn.proj.weight.any()
+    assert not blk.mlp.out.bias.any() and not m.t_embedder.mlp[0].bias.any()
+    assert not blk.adaLN[-1].weight.any() and not m.final_layer.linear.weight.any()
+    assert not m.pre_conv.weight.any()
+    try:
+        ConditionedAudioDiT(**_text_kw(init="xavier"))
+        raise AssertionError("an unknown init should have raised")
+    except ValueError:
+        pass
+
+
+def test_grad_checkpointing():
+    x, t, tok, mask = _text_inputs()
+    grads, losses = [], []
+    for ckpt in (False, True):
+        torch.manual_seed(0)
+        m = ConditionedAudioDiT(**_text_kw(adaln="per_block", drop=0.1, grad_checkpointing=ckpt))
+        _wake_up(m)
+        m.train()
+        torch.manual_seed(1)
+        loss = m(x, t, text_context=tok, text_context_mask=mask).square().mean()
+        loss.backward()
+        losses.append(loss.item())
+        grads.append([p.grad.clone() for p in m.parameters() if p.grad is not None])
+    assert losses[0] == losses[1]
+    assert len(grads[0]) == len(grads[1])
+    assert all(torch.equal(a, b) for a, b in zip(*grads))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

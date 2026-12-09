@@ -288,6 +288,8 @@ def main():
         memory_tokens=ckpt["memory_tokens"],
         t_features=ckpt["t_features"],
         adaln=ckpt["adaln"],
+        gated_attention=ckpt["gated_attention"],
+        cross_adaln=ckpt["cross_adaln"],
         inpainting=inpainting,
         token_dim=CODEC.latent_dim,
     ).to(device)
