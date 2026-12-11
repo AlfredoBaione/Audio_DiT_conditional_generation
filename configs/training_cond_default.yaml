@@ -10,7 +10,7 @@ model:
   attention: standard        # standard | differential
   qk_norm: true
   memory_tokens: 0          # 0 = off
-  t_features: low_freq      # high_freq | low_freq
+  t_features: low_freq      # high_freq | med_freq | low_freq
   adaln: per_block              # shared | per_block
   gated_attention: false
   cross_adaln: false        # text in cross-attention only

@@ -18,6 +18,7 @@ ADALN_KINDS = ("shared", "per_block")
 INIT_KINDS = ("pytorch", "depth_scaled")
 T_FEATURE_CYCLES = {
     "high_freq": (0.5, 10000.0),
+    "med_freq": (1000 * 10000 ** (-127 / 128) / (2 * math.pi), 1000 / (2 * math.pi)),
     "low_freq": (1e-4 / (2 * math.pi), 1.0 / (2 * math.pi)),
 }
 QK_NORM_EPS = 1e-6
